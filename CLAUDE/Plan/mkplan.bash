@@ -12,7 +12,7 @@
 #
 # Usage:
 #   <plan-dir>/mkplan.bash "descriptive-kebab-name"
-#   <plan-dir>/mkplan.bash --journal <plan-number> <category> <body-file> [--ref R] [--title T]
+#   <plan-dir>/mkplan.bash --journal <plan-number|plan-folder-name> <category> <body-file> [--ref R] [--title T]
 #   <plan-dir>/mkplan.bash --resolve-conflict <day-file>
 #
 # Deployment contract (READ THIS):
@@ -77,6 +77,19 @@ readonly LOCK_BASENAME=".mkplan.lock"
 readonly COMMON_DIR_LOCK_BASENAME="hooksdaemon-mkplan.lock"
 readonly LOCK_MAX_ATTEMPTS=100
 readonly LOCK_RETRY_SECONDS=0.1
+readonly CONFIG_LOCK_MAX_ATTEMPTS=30
+readonly CONFIG_LOCK_RETRY_SECONDS=0.1
+# Remote plan-number scan (GitHub #154). The fetch budget equals the daemon's
+# Timeout.GIT_FETCH_SESSION; a test pins the two together.
+readonly REMOTE_FETCH_TIMEOUT_DEFAULT_SECONDS=30
+# MKPLAN_REMOTE_FETCH_TIMEOUT_SECONDS lowers (or raises) it, mainly for tests.
+REMOTE_FETCH_TIMEOUT_SECONDS="${MKPLAN_REMOTE_FETCH_TIMEOUT_SECONDS:-$REMOTE_FETCH_TIMEOUT_DEFAULT_SECONDS}"
+readonly REMOTE_FETCH_TIMEOUT_SECONDS
+readonly REMOTE_ARCHIVE_FOLDERS=(Completed Cancelled)
+# Overall deadline for listing the remote's plan folders (the fetch has its own).
+# MKPLAN_REMOTE_SCAN_BUDGET_SECONDS overrides it, mainly for tests.
+REMOTE_SCAN_BUDGET_SECONDS="${MKPLAN_REMOTE_SCAN_BUDGET_SECONDS:-20}"
+readonly REMOTE_SCAN_BUDGET_SECONDS
 
 # Journal assets (Plan 00163), also used by --journal (Plan 00427).
 readonly JOURNAL_DIR_BASENAME="JOURNAL"
@@ -90,14 +103,32 @@ readonly JOURNAL_DAYFILE_NAME_PATTERN='^[0-9]{1,5}-Journal-[0-9]{2}-[0-9]{2}-[0-
 readonly JOURNAL_CATEGORIES=(action finding decision thought blocker handoff correction)
 
 # A `correction` entry (ledger 00422 N3) names the entry it corrects in its
-# REF: HH:MM for an entry in today's day-file, or YY-MM-DD/HH:MM for one in an
-# earlier day-file of the same plan. The entry must exist when it is named.
+# REF: HH:MM for an entry stamped today, or YY-MM-DD/HH:MM for one on an
+# earlier day of the same plan. The entry must exist when it is named.
 readonly JOURNAL_CORRECTION_CATEGORY="correction"
-readonly JOURNAL_CORRECTION_REF_PATTERN='^(([0-9]{2}-[0-9]{2}-[0-9]{2})/)?([0-9]{2}:[0-9]{2})$'
+#
+# The two forms are written ONCE, as the words the help prints; the regex is
+# built from them (each pair of letters is a two-digit field), so the help
+# text and the validator cannot drift apart.
+readonly JOURNAL_REF_TIME_FORM='HH:MM'
+readonly JOURNAL_REF_DAY_FORM='YY-MM-DD'
+_ref_form_to_pattern() {
+    local form="$1"
+    printf '%s' "${form//[HMYD][HMYD]/[0-9]{2\}}"
+}
+JOURNAL_CORRECTION_REF_PATTERN="^(($(_ref_form_to_pattern "$JOURNAL_REF_DAY_FORM"))/)?($(_ref_form_to_pattern "$JOURNAL_REF_TIME_FORM"))\$"
+readonly JOURNAL_CORRECTION_REF_PATTERN
 
-# Populated once the lock is held, so the EXIT trap only ever removes a lock
+# What a plan folder name's slug may hold: letters, digits, dot, underscore,
+# plus and hyphen, starting with a letter or digit and never containing "..".
+# No slash, whitespace or glob character can pass, so the slug cannot be read
+# as a path or a pattern; the exact existing-directory check is the real gate.
+readonly JOURNAL_SLUG_PATTERN='^[A-Za-z0-9][A-Za-z0-9._+-]*$'
+
+# Populated once the lock file is held, so the EXIT trap only ever removes a lock
 # this process actually owns (never another runner's lock on a timeout-die).
 lock_held=""
+lock_owner_pid=""
 
 # --- helpers ---------------------------------------------------------------
 
@@ -106,11 +137,25 @@ die() {
     exit 1
 }
 
+# The --journal synopsis, printed with $1 as the first line's lead-in and the
+# same width of blanks on the second. It names the legal categories (read from
+# JOURNAL_CATEGORIES, so it cannot drift) and the --ref format a correction
+# needs, because a wrong category or a missing --ref is the usual mistake.
+journal_synopsis() {
+    local lead="$1" categories blank
+    categories="$(IFS='|'; printf '%s' "${JOURNAL_CATEGORIES[*]}")"
+    blank="${lead//?/ }"
+    printf '%smkplan.bash --journal <plan-number|plan-folder-name> <%s> <body-file> [--ref R] [--title T]\n' \
+        "$lead" "$categories"
+    printf '%s  (a correction REQUIRES --ref: %s for an entry stamped today, %s/%s for an earlier day)\n' \
+        "$blank" "$JOURNAL_REF_TIME_FORM" "$JOURNAL_REF_DAY_FORM" "$JOURNAL_REF_TIME_FORM"
+}
+
 usage() {
+    printf 'Usage: mkplan.bash "descriptive-kebab-name"\n' >&2
+    journal_synopsis "       " >&2
+    printf '       mkplan.bash --resolve-conflict <day-file>\n' >&2
     cat >&2 <<'USAGE'
-Usage: mkplan.bash "descriptive-kebab-name"
-       mkplan.bash --journal <plan-number> <category> <body-file> [--ref R] [--title T]
-       mkplan.bash --resolve-conflict <day-file>
 
 Creates the next sequentially-numbered plan folder (in this script's own
 directory, or $MKPLAN_PLAN_DIR if set) and scaffolds its PLAN.md.
@@ -134,10 +179,20 @@ USAGE
 }
 
 # Release the scaffold lock. Only removes the lock if THIS process took it
-# (lock_held set) and the dir is still present — never another runner's lock.
+# (lock_held set) and the file is still present — never another runner's lock.
 release_lock() {
-    if [[ -n "$lock_held" && -d "$lock_held" ]]; then
-        rmdir "$lock_held"
+    # The EXIT trap can fire in a command-substitution subshell on some bash
+    # builds; that subshell shares lock_held but is not the owner, and removing
+    # the lock there would let a second runner in while the first still works.
+    # BASHPID is the current process (bash 4+); $$ is the fallback where it is
+    # unset, which keeps the old behaviour on bash 3.2.
+    if [[ -n "$lock_held" && "${BASHPID:-$$}" == "$lock_owner_pid" ]]; then
+        # Remove only a lock still holding OUR pid, and forget it either way:
+        # after an early release a later runner may own a lock at this path.
+        if [[ -f "$lock_held" && "$(<"$lock_held")" == "$lock_owner_pid" ]]; then
+            rm -f -- "$lock_held"
+        fi
+        lock_held=""
     fi
 }
 
@@ -150,7 +205,7 @@ is_usable_git_dir() {
     [[ -d "$candidate" ]]
 }
 
-# Print the directory the scaffold lock lives in: the repository's common git
+# Print the scaffold lock file's path. It lives in the repository's common git
 # dir when git answers with exactly one absolute path naming an existing
 # directory, else the plan dir. Old git does not know the path-format option,
 # echoes it back and exits 0, so the exit status alone proves nothing about
@@ -165,22 +220,58 @@ scaffold_lock_dir() {
     fi
 }
 
-# Acquire an exclusive lock via atomic `mkdir`. Portable
-# (Linux + macOS/BSD, no `flock` dependency) and silent: mkdir's stderr is
-# captured (2>&1 into a var, NOT discarded) and only surfaced if we time out.
+# Create the lock file exclusively, holding $2 (the owner pid). Bash's
+# noclobber redirect opens a missing file with O_CREAT|O_EXCL, so exactly one
+# caller can succeed; set -C is scoped to the subshell. The external `mkdir`
+# is NOT used: the uutils mkdir on Ubuntu 25.10+ let two runners both
+# "create" one lock directory (Plan 00474 N568). A lock DIRECTORY left at the
+# path by an older mkplan makes the open fail too, so it is honoured as held.
+create_lock_file() {
+    (set -C && printf '%s\n' "$2" > "$1")
+}
+
+# Acquire an exclusive lock via an exclusive file create. Portable
+# (Linux + macOS/BSD, no `flock` dependency) and silent: the create's stderr
+# is captured (2>&1 into a var, NOT discarded) and only surfaced on timeout.
 acquire_lock() {
-    local lock_dir="$1"
-    local attempts=0 err
-    while ! err="$(mkdir "$lock_dir" 2>&1)"; do
+    local lock_file="$1"
+    local attempts=0 err owner="${BASHPID:-$$}"
+    while ! err="$(create_lock_file "$lock_file" "$owner" 2>&1)"; do
         attempts=$((attempts + 1))
         if (( attempts >= LOCK_MAX_ATTEMPTS )); then
-            die "timed out acquiring plan lock '$lock_dir' (concurrent run, or a stale lock — remove the directory if no other mkplan is running). Last error: $err"
+            die "timed out acquiring plan lock '$lock_file' (concurrent run, or a stale lock — remove it if no other mkplan is running). Last error: $err"
         fi
         sleep "$LOCK_RETRY_SECONDS"
     done
-    lock_held="$lock_dir"
-    # Release on any exit path once we hold it.
-    trap release_lock EXIT INT TERM
+    lock_held="$lock_file"
+    lock_owner_pid="$owner"
+    # Release on any exit path once we hold it. INT/TERM must EXIT (which runs
+    # the EXIT trap). A trap that only released the lock would return into the
+    # critical section, unlocked, and let a second runner allocate the same
+    # number (Plan 00474).
+    trap release_lock EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
+
+# Write the counter to the local git config. Git does not retry its own
+# .git/config.lock, so any concurrent git process (another tool, an IDE, a
+# parallel runner's git call) can make a single write fail. Retry ONLY that
+# failure, briefly; any other git error is fatal at once. stderr is captured
+# into a variable, never discarded.
+write_counter() {
+    local repo="$1" value="$2"
+    local attempts=0 err
+    while ! err="$(git -C "$repo" config --local "$COUNTER_KEY" "$value" 2>&1)"; do
+        if [[ "$err" != *"could not lock config file"* ]]; then
+            die "failed to write git counter $COUNTER_KEY: $err"
+        fi
+        attempts=$((attempts + 1))
+        if (( attempts >= CONFIG_LOCK_MAX_ATTEMPTS )); then
+            die "timed out waiting for the git config lock while writing $COUNTER_KEY (another git process holds config.lock, or it is stale -- remove it if no git is running). Last error: $err"
+        fi
+        sleep "$CONFIG_LOCK_RETRY_SECONDS"
+    done
 }
 
 # Walk one directory for filesystem_highest, recursing into every folder that is not
@@ -218,6 +309,92 @@ filesystem_highest() {
     scan_plan_tree "$plan_dir"
     shopt -u nullglob dotglob
     printf '%d' "$scan_highest_result"
+}
+
+# Remote scan (GitHub #154): the counter and the disk are both local, so two
+# clones can take the same number. Mirrors remote_highest_plan_number
+# (handlers/utils/plan_numbering.py); the fetch budget is Timeout.GIT_FETCH_SESSION,
+# pinned by tests/unit/scripts/test_mkplan_remote_scan.py. READ-ONLY: it fetches
+# and lists tree names, and never pushes. mkplan is the only caller that fetches;
+# the daemon's hook path reads the already-fetched refs. A ref that is not a
+# commit, a failed ls-tree, or an exceeded scan deadline leaves the remote
+# unchecked, as in the daemon. Unlike the daemon (one cat-file --batch) this
+# runs one ls-tree per DISTINCT plan folder tree: bash cannot parse the raw
+# tree bytes, so the deadline is what bounds it.
+default_remote() {
+    local root="$1" remotes
+    remotes="$(git -C "$root" remote)" || return 1
+    [[ -n "$remotes" ]] || return 1
+    if grep -qx 'origin' <<<"$remotes"; then
+        printf 'origin'
+    else
+        printf '%s' "${remotes%%$'\n'*}"
+    fi
+}
+
+# Sets the global `remote_highest_result` (0 when no plan is on the remote) and
+# returns 0, or returns 1 when the remote could not be checked.
+remote_highest() {
+    local root="$1" rel="$2" remote ref name
+    remote_highest_result=0
+    remote="$(default_remote "$root")" || return 1
+    local refs listing
+    # Stock macOS ships no `timeout` (coreutils installs it as `gtimeout`).
+    # With neither present the fetch runs WITHOUT a time limit rather than
+    # always failing, so a hung remote can stall here on such a host.
+    local -a limiter=()
+    if command -v timeout >/dev/null; then
+        limiter=(timeout "$REMOTE_FETCH_TIMEOUT_SECONDS")
+    elif command -v gtimeout >/dev/null; then
+        limiter=(gtimeout "$REMOTE_FETCH_TIMEOUT_SECONDS")
+    fi
+    # The ${arr[@]+...} form keeps an empty array safe under `set -u` on bash 3.2.
+    if ! GIT_TERMINAL_PROMPT=0 ${limiter[@]+"${limiter[@]}"} \
+        git -C "$root" fetch --quiet --no-tags "$remote" >/dev/null; then
+        return 1
+    fi
+    # One overall deadline for the listing, however many branches exist. Branch
+    # trees are deduplicated (and so are the plan folders inside them) before any
+    # ls-tree runs, so a branch that changed no plan costs no process.
+    local deadline=$((SECONDS + REMOTE_SCAN_BUDGET_SECONDS)) line otype tree spec
+    local -a trees=() specs=()
+    refs="$(git -C "$root" for-each-ref --format='%(objecttype) %(tree) %(refname)' \
+        "refs/remotes/$remote/")" || return 1
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        otype="${line%% *}"
+        tree="${line#* }"
+        tree="${tree%% *}"
+        [[ "$otype" == commit && -n "$tree" ]] || return 1
+        trees+=("$tree")
+    done <<<"$refs"
+    (( ${#trees[@]} > 0 )) || return 0
+    while IFS= read -r tree; do
+        for spec in "$rel" "${REMOTE_ARCHIVE_FOLDERS[@]/#/$rel/}"; do
+            specs+=("$tree:$spec")
+        done
+    done < <(printf '%s\n' "${trees[@]}" | sort -u)
+    # `missing` lines are plan folders a branch does not have; real ones are shas.
+    listing="$(printf '%s\n' "${specs[@]}" | git -C "$root" cat-file --batch-check)" || return 1
+    local -a folder_ids=()
+    while IFS= read -r line; do
+        [[ "$line" == *" tree "* ]] && folder_ids+=("${line%% *}")
+    done <<<"$listing"
+    (( ${#folder_ids[@]} > 0 )) || return 0
+    refs="$(printf '%s\n' "${folder_ids[@]}" | sort -u)"
+    while IFS= read -r ref; do
+        (( SECONDS < deadline )) || return 1
+        listing="$(git -C "$root" ls-tree --name-only "$ref")" || return 1
+        while IFS= read -r name; do
+            name="${name##*/}"
+            if [[ "$name" =~ ^([0-9]{1,5})-[a-zA-Z] ]]; then
+                if (( 10#${BASH_REMATCH[1]} > remote_highest_result )); then
+                    remote_highest_result=$((10#${BASH_REMATCH[1]}))
+                fi
+            fi
+        done <<<"$listing"
+    done <<<"$refs"
+    return 0
 }
 
 # Plan folders in the plan ROOT only -- the same set the dedupe scout is told
@@ -262,6 +439,80 @@ resolve_plan_dir() {
     plan_dir="$(cd -P "$(dirname "$source_path")" && pwd)"
 }
 
+# --- hybrid storage (Plan 00649) --------------------------------------------
+# With plan_workflow.storage: hybrid, NEW plans live on the orphan `plans`
+# branch, checked out in one shared worktree, and show up in the plan dir as
+# links. The daemon CLI owns that config, so ask it. With no CLI, or with
+# storage: tree (the default), nothing below changes what this script does.
+# MKPLAN_HOOKS_DAEMON names the CLI explicitly (tests, unusual layouts).
+meta_dir=""
+meta_cli=""
+
+find_daemon_cli() {
+    local root="$1" candidate
+    if [[ -n "${MKPLAN_HOOKS_DAEMON:-}" ]]; then
+        meta_cli="$MKPLAN_HOOKS_DAEMON"
+        return 0
+    fi
+    for candidate in "$root/bin/hooks-daemon" "$root/.claude/hooks-daemon/bin/hooks-daemon"; do
+        if [[ -x "$candidate" ]]; then
+            meta_cli="$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Run `hooks-daemon plans <args>` for this repository ($repo_root is set by the caller).
+plans_cli() {
+    "$meta_cli" plans "$@" --project-root "$repo_root"
+}
+
+# Sets the global meta_dir: the plans worktree (a resolved path) in hybrid mode,
+# empty otherwise. A CLI failure is fatal: guessing "tree" would put a plan in
+# the wrong store.
+resolve_meta_dir() {
+    local storage
+    meta_dir=""
+    find_daemon_cli "$1" || return 0
+    # The cheap text check comes first: a tree-mode project (the default) never
+    # starts the Python CLI on a mkplan run. Only a config that asks for the
+    # plans branch needs the CLI, and then a CLI failure is fatal: guessing
+    # "tree" there would put the plan in the wrong store.
+    local config_file="$1/.claude/hooks-daemon.yaml" config_text=""
+    if [[ -f "$config_file" ]]; then
+        config_text="$(<"$config_file")"
+    fi
+    if ! [[ "$config_text" =~ (^|$'\n')[[:space:]]*storage:[[:space:]]*(hybrid|meta_branch) ]]; then
+        return 0
+    fi
+    storage="$(plans_cli query storage)" ||
+        die "plan_workflow.storage asks for the plans branch but $meta_cli failed; fix it (for a missing venv: $meta_cli repair)"
+    case "$storage" in
+        tree) return 0 ;;
+        hybrid) ;;
+        *) die "plan_workflow.storage '$storage' is not supported by mkplan.bash (use tree or hybrid)" ;;
+    esac
+    meta_dir="$(plans_cli query worktree)" || die "could not read the plans worktree from $meta_cli"
+}
+
+# Best effort: bring origin's plans branch up to date so its plan numbers count.
+fetch_meta_branch() {
+    local remote branch fetch_err
+    remote="$(default_remote "$repo_root")" || return 0
+    branch="$(plans_cli query branch)" || die "could not read the plans branch name"
+    local -a limiter=()
+    if command -v timeout >/dev/null; then
+        limiter=(timeout "$REMOTE_FETCH_TIMEOUT_SECONDS")
+    fi
+    if ! fetch_err="$(GIT_TERMINAL_PROMPT=0 ${limiter[@]+"${limiter[@]}"} \
+        git -C "$repo_root" fetch --quiet --no-tags "$remote" \
+        "refs/heads/$branch:refs/remotes/$remote/$branch" 2>&1)"; then
+        printf 'mkplan: could not fetch %s/%s (%s); using local plans-branch numbers only\n' \
+            "$remote" "$branch" "$fetch_err" >&2
+    fi
+}
+
 # True (0) iff $1 is one of the legal journal categories.
 _journal_category_is_valid() {
     local candidate="$1" known
@@ -272,31 +523,41 @@ _journal_category_is_valid() {
 }
 
 journal_usage() {
+    journal_synopsis "Usage: " >&2
+    local category_list
+    category_list="$(IFS=,; printf '%s' "${JOURNAL_CATEGORIES[*]/#/ }")"
+    category_list="${category_list# }"
     cat >&2 <<'USAGE'
-Usage: mkplan.bash --journal <plan-number> <category> <body-file> [--ref R] [--title T]
 
-Appends one entry to today's JOURNAL/ day-file for an existing plan. The
-script reads the clock itself (UTC) -- it never accepts a time from the
-caller. Never rewrites: the day-file is created from _JOURNAL_TEMPLATE_.md
-when absent, then the entry is appended.
+Adds one entry to an existing plan's JOURNAL/ as its own new file,
+JOURNAL/YYYY-MM-DD/HHMMSSZ-<category>-<hex>.md. The script reads the clock
+itself (UTC) -- it never accepts a time from the caller. It never opens an
+existing file, so two branches that journal the same day cannot conflict.
 
 This is THE way to add a journal entry. The hooks daemon denies an entry
-written by hand (Edit, Write, a heredoc or a redirect into a day-file),
+written by hand (Edit, Write, a heredoc or a redirect into JOURNAL/),
 because a hand-typed time can be wrong and an append-only journal cannot
 correct it until the clock has passed the wrong time.
 
 Arguments:
-  plan-number  Required. The plan's number, e.g. 427 or 00427.
-  category     Required. One of: action, finding, decision, thought,
-               blocker, handoff, correction.
+  plan-number  Required. The plan's number, e.g. 427 or 00427, or its full
+               folder name, e.g. 00427-my-plan (which must exist exactly).
+USAGE
+    printf '  category     Required. One of: %s.\n' "$category_list" >&2
+    cat >&2 <<'USAGE'
   body-file    Required. Path to a file holding the entry body (markdown).
 
 Options:
   --ref R      Optional task/phase reference (e.g. T2.1, P1). Defaults to
                the grammar's "no ref" marker (an em dash). REQUIRED for a
-               correction, where it names the entry being corrected: HH:MM
-               for an entry in today's day-file, or YY-MM-DD/HH:MM for one
-               in an earlier day-file. That entry must exist. The corrected
+USAGE
+    printf '               correction, where it names the entry being corrected: %s\n' \
+        "$JOURNAL_REF_TIME_FORM" >&2
+    printf '               for an entry stamped today, or %s/%s for one on an\n' \
+        "$JOURNAL_REF_DAY_FORM" "$JOURNAL_REF_TIME_FORM" >&2
+    cat >&2 <<'USAGE'
+               earlier day (in its entry folder or a legacy day-file). That
+               entry must exist. The corrected
                entry is never edited or moved.
   --title T    Optional short title appended to the heading.
 
@@ -304,6 +565,8 @@ Example (write the BODY first, e.g. with the Write tool; the script writes
 the "## HH:MM · category · REF" heading itself):
   mkplan.bash --journal 427 finding untracked/scratch/entry.md --title "short title"
   mkplan.bash --journal 427 correction untracked/scratch/fix.md --ref 09:50
+The body file is scratch: once appended, the journal entry is what git keeps,
+and the scratch sweep removes the body after 24 hours by default.
 USAGE
 }
 
@@ -328,6 +591,48 @@ _journal_has_entry_at() {
     ' "$dayfile"
 }
 
+# True (0) iff a journal entry stamped HH:MM exists for the day YY-MM-DD: in
+# that day's legacy day-file, or in any file of that day's entry folder.
+_journal_day_has_entry_at() {
+    local journal_dir="$1" padded_number="$2" day_yy="$3" entry_time="$4"
+    local entry_file
+    _journal_has_entry_at "$journal_dir/$padded_number-Journal-$day_yy.md" "$entry_time" && return 0
+    for entry_file in "$journal_dir/20$day_yy"/*.md; do
+        [[ -f "$entry_file" ]] || continue
+        _journal_has_entry_at "$entry_file" "$entry_time" && return 0
+    done
+    return 1
+}
+
+# Write ONE new journal entry file and print its path (Plan 00543).
+#   $1 journal dir   $2 YYYY-MM-DD   $3 HHMMSS   $4 category   $5 entry text
+# Layout: JOURNAL/YYYY-MM-DD/HHMMSSZ-<category>-<6 hex>.md. The file is created
+# with noclobber, so a name collision fails loudly and never overwrites.
+_write_journal_entry() {
+    local journal_dir="$1" entry_ymd="$2" entry_hms="$3" category="$4" text="$5"
+    local day_dir="$journal_dir/$entry_ymd" suffix entry_file
+    mkdir -p "$day_dir" || return 1
+    suffix="$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')" || return 1
+    entry_file="$day_dir/${entry_hms}Z-$category-$suffix.md"
+    ( set -o noclobber; printf '%s\n' "$text" > "$entry_file" ) || return 1
+    printf '%s\n' "$entry_file"
+}
+
+# Append a plan folder to the caller's `matches` array when its numeric prefix
+# equals NUMBER by VALUE (so a legacy 3-digit folder 022-old matches 22, 022 and
+# 00022) and, when SLUG is given, the rest of its name equals SLUG exactly.
+#   $1 folder path   $2 number   $3 slug (may be empty)
+_journal_note_plan_match() {
+    local folder="$1" number="$2" slug="$3" name
+    name="${folder##*/}"
+    [[ "$name" =~ ^([0-9]+)-(.*)$ ]] || return 0
+    (( 10#${BASH_REMATCH[1]} == 10#$number )) || return 0
+    if [[ -n "$slug" && "${BASH_REMATCH[2]}" != "$slug" ]]; then
+        return 0
+    fi
+    matches+=( "$folder/" )
+}
+
 # Append one journal entry to an existing plan's JOURNAL/, per Plan 00427
 # D1-D6a. Every validation happens BEFORE any filesystem mutation, so a
 # rejected call writes nothing (D5). Deliberately does NOT call acquire_lock
@@ -342,7 +647,7 @@ run_journal_mode() {
         die "--journal expects at least 3 arguments (plan-number, category, body-file), got $#"
     fi
 
-    local plan_number="$1" category="$2" body_file="$3"
+    local plan_arg="$1" plan_number="$1" category="$2" body_file="$3"
     shift 3
 
     local ref="—" entry_title=""
@@ -365,8 +670,19 @@ run_journal_mode() {
         esac
     done
 
+    # The plan is named by number (427, 00427) or by its full folder name
+    # (00427-my-plan, a trailing slash from tab completion tolerated).
+    local plan_slug=""
+    plan_number="${plan_number%/}"
+    if [[ "$plan_number" =~ ^([0-9]{1,5})-(.*)$ ]]; then
+        plan_number="${BASH_REMATCH[1]}"
+        plan_slug="${BASH_REMATCH[2]}"
+        if [[ ! "$plan_slug" =~ $JOURNAL_SLUG_PATTERN || "$plan_slug" == *..* ]]; then
+            die "invalid plan '$plan_arg' -- a plan folder name is NNNNN- then letters, digits, . _ + or - only (no slash, space, glob character or '..')"
+        fi
+    fi
     if [[ ! "$plan_number" =~ ^[0-9]{1,5}$ ]]; then
-        die "invalid plan number '$plan_number' -- expected digits, e.g. 427 or 00427"
+        die "invalid plan '$plan_arg' -- expected a number (427 or 00427) or a plan folder name (00427-my-plan)"
     fi
     local padded_number
     printf -v padded_number '%0*d' "$NUMBER_WIDTH" "$((10#$plan_number))"
@@ -378,7 +694,7 @@ run_journal_mode() {
     local corrected_day="" corrected_time=""
     if [[ "$category" == "$JOURNAL_CORRECTION_CATEGORY" ]]; then
         if [[ ! "$ref" =~ $JOURNAL_CORRECTION_REF_PATTERN ]]; then
-            die "a correction needs --ref naming the entry it corrects: HH:MM in today's day-file, or YY-MM-DD/HH:MM in an earlier one (got '$ref')"
+            die "a correction needs --ref naming the entry it corrects: HH:MM for an entry stamped today, or YY-MM-DD/HH:MM for one on an earlier day (got '$ref')"
         fi
         corrected_day="${BASH_REMATCH[2]}"
         corrected_time="${BASH_REMATCH[3]}"
@@ -408,17 +724,30 @@ run_journal_mode() {
         nullglob_was_set=1
     fi
     shopt -s nullglob
-    matches=( "$plan_dir/$padded_number-"*/ "$plan_dir"/*/"$padded_number-"*/ )
+    local top sub
+    for top in "$plan_dir"/*/; do
+        # A numbered top-level folder is a plan; any other is a container
+        # (Completed, archive) whose children are plans.
+        if [[ "${top%/}" =~ /[0-9]+-[^/]*$ ]]; then
+            _journal_note_plan_match "${top%/}" "$plan_number" "$plan_slug"
+        else
+            for sub in "$top"*/; do
+                _journal_note_plan_match "${sub%/}" "$plan_number" "$plan_slug"
+            done
+        fi
+    done
     if (( ! nullglob_was_set )); then
         shopt -u nullglob
     fi
     if [[ ${#matches[@]} -eq 0 ]]; then
-        die "no plan folder found for number $padded_number under $plan_dir"
+        die "no plan folder found for '$plan_arg' (number $plan_number${plan_slug:+, name $plan_slug}) under $plan_dir -- accepted: the number in any zero-padding (22, 022, 00022) or the full folder name (022-old, 00022-my-plan)"
     fi
     if [[ ${#matches[@]} -gt 1 ]]; then
-        die "multiple plan folders match number $padded_number: ${matches[*]}"
+        die "multiple plan folders match number $plan_number: ${matches[*]} -- name one by its full folder name"
     fi
     local plan_folder="${matches[0]%/}"
+    local folder_number="${plan_folder##*/}"
+    folder_number="${folder_number%%-*}"
 
     local journal_template_file="$plan_dir/$JOURNAL_TEMPLATE_BASENAME"
     if [[ ! -f "$journal_template_file" ]]; then
@@ -429,65 +758,49 @@ run_journal_mode() {
 
     # Read the clock ITSELF, normalised to UTC (D2, D3) -- the caller never
     # supplies a time, so a two-writer cross-zone pair stays consistent. A
-    # SINGLE `date` call produces both fields so a midnight-UTC straddle can't
-    # pair a pre-boundary day with a post-boundary time (or vice versa) --
-    # two separate calls could otherwise write e.g. a "## 00:00" entry into
-    # the PREVIOUS day's file.
-    local journal_stamp journal_day journal_time
-    journal_stamp="$(date -u +%y-%m-%d' '%H:%M)"
-    journal_day="${journal_stamp%% *}"
-    journal_time="${journal_stamp##* }"
-
-    local journal_file="$journal_dir/$padded_number-Journal-$journal_day.md"
+    # SINGLE `date` call produces the folder date and the time so a
+    # midnight-UTC straddle can't pair a pre-boundary day with a post-boundary
+    # time (or vice versa).
+    local journal_stamp journal_ymd journal_hms journal_day journal_time
+    journal_stamp="$(date -u +%Y-%m-%d' '%H%M%S)"
+    journal_ymd="${journal_stamp%% *}"
+    journal_hms="${journal_stamp##* }"
+    journal_day="${journal_ymd:2}"
+    journal_time="${journal_hms:0:2}:${journal_hms:2:2}"
 
     # A correction's named entry is checked before anything is written, so a
     # dangling reference writes nothing (D5).
     if [[ -n "$corrected_time" ]]; then
-        local corrected_file="$journal_dir/$padded_number-Journal-${corrected_day:-$journal_day}.md"
-        if ! _journal_has_entry_at "$corrected_file" "$corrected_time"; then
-            die "--ref $ref names no entry: there is no '## $corrected_time' entry in ${corrected_file#"$repo_root"/}"
+        local corrected_yy="${corrected_day:-$journal_day}"
+        if ! _journal_day_has_entry_at "$journal_dir" "$folder_number" "$corrected_yy" "$corrected_time"; then
+            die "--ref $ref names no entry: there is no '## $corrected_time' entry for $corrected_yy in ${journal_dir#"$repo_root"/}"
         fi
     fi
 
     # --- validation complete; every mutation below this line -----------
 
-    mkdir -p "$journal_dir" || die "could not create journal folder: $journal_dir"
-
-    if [[ ! -f "$journal_file" ]]; then
-        local folder_name plan_title owner journal_body
-        folder_name="$(basename "$plan_folder")"
-        plan_title="${folder_name#*-}"
-        plan_title="${plan_title//-/ }"
-        if ! owner="$(git -C "$repo_root" config user.name)" || [[ -z "$owner" ]]; then
-            owner="Unknown"
-        fi
-        if ! journal_body="$(cat "$journal_template_file")"; then
-            die "could not read journal template '$journal_template_file'"
-        fi
-        # The template ends with a seeded `## {{TIME}} · action` entry that
-        # records plan CREATION. A day-file opened here is not a creation, so
-        # only the preamble above that entry is kept (Plan 00461).
-        journal_body="${journal_body%%$'\n'"## {{TIME}}"*}"
-        journal_body="${journal_body%$'\n'}"
-        journal_body="${journal_body//\{\{PLAN_NUMBER\}\}/$padded_number}"
-        journal_body="${journal_body//\{\{PLAN_TITLE\}\}/$plan_title}"
-        journal_body="${journal_body//\{\{DATE\}\}/$journal_day}"
-        journal_body="${journal_body//\{\{TIME\}\}/$journal_time}"
-        journal_body="${journal_body//\{\{OWNER\}\}/$owner}"
-        printf '%s\n' "$journal_body" > "$journal_file"
-    fi
-
-    # Append-only (D4): the block below only ever adds bytes at the bottom.
+    # One NEW file per entry (Plan 00543): an existing journal file is never
+    # opened, so two branches journalling the same plan on the same day add
+    # different files and merge without a conflict.
     local heading="## $journal_time · $category · $ref"
     if [[ -n "$entry_title" ]]; then
-        heading="$heading   — $entry_title"
+        # Single spaces only: formatters collapse a run of spaces in a
+        # heading, and an entry is immutable once committed (Plan 00594).
+        heading="$heading — $entry_title"
     fi
-    {
-        printf '\n%s\n\n' "$heading"
-        printf '%s\n' "$body"
-    } >> "$journal_file"
+    local journal_file
+    journal_file="$(_write_journal_entry "$journal_dir" "$journal_ymd" "$journal_hms" "$category" "$heading"$'\n\n'"$body")" \
+        || die "could not write a journal entry under $journal_dir"
 
-    printf 'mkplan: appended a %s entry to %s\n' "$category" "${journal_file#"$repo_root"/}" >&2
+    printf 'mkplan: wrote a %s entry to %s\n' "$category" "${journal_file#"$repo_root"/}" >&2
+
+    # A plan on the plans branch is reached through a link in the plan dir (a
+    # tree plan is a real folder): commit the entry there (Plan 00649).
+    resolve_meta_dir "$repo_root"
+    if [[ -n "$meta_dir" && -L "$plan_folder" ]]; then
+        plans_cli commit -m "Plan $padded_number journal: $category" "$journal_file" >&2 \
+            || die "could not commit the journal entry on the plans branch"
+    fi
     printf '%s\n' "$journal_file"
 }
 
@@ -751,10 +1064,30 @@ fi
 
 plan_rel="${plan_dir#"$repo_root"/}"
 
+# Hybrid storage (Plan 00649): the plans worktree must exist before a number is
+# taken, and its plan numbers (local and origin's) count towards the next one.
+meta_highest=0
+resolve_meta_dir "$repo_root"
+if [[ -n "$meta_dir" ]]; then
+    plans_cli mount --quiet >&2 || die "plans mount failed"
+    fetch_meta_branch
+    meta_highest="$(plans_cli query highest)" || die "could not read the plans branch's highest plan number"
+fi
+
 # --- take the lock, then resolve + sanity-check the next number ------------
 
 # Everything from here to the counter write is the critical section: a single
-# atomic-mkdir lock serialises concurrent runners so no two assign the same N.
+# exclusively-created lock file serialises concurrent runners so no two assign
+# the same N.
+# The remote scan runs BEFORE the lock: a fetch can take up to its whole budget
+# and a waiting runner gives up on the lock sooner than that.
+if remote_highest "$repo_root" "$plan_rel"; then
+    remote_highest_value="$remote_highest_result"
+else
+    remote_highest_value=0
+    printf 'mkplan: remote could not be checked; using local plan numbers only\n' >&2
+fi
+
 acquire_lock "$(scaffold_lock_dir "$plan_dir")"
 
 fs_highest="$(filesystem_highest "$plan_dir")"
@@ -784,6 +1117,19 @@ if (( fs_highest > counter )); then
     counter="$fs_highest"
 fi
 
+# Other clones' pushed plans take numbers too (GitHub #154).
+if (( remote_highest_value > counter )); then
+    printf 'mkplan: highest plan on the remote (%s) is ahead of the counter (%s); advancing it\n' \
+        "$remote_highest_value" "$counter" >&2
+    counter="$remote_highest_value"
+fi
+
+if (( meta_highest > counter )); then
+    printf 'mkplan: highest plan on the plans branch (%s) is ahead of the counter (%s); advancing it\n' \
+        "$meta_highest" "$counter" >&2
+    counter="$meta_highest"
+fi
+
 next=$((counter + 1))
 printf -v padded '%0*d' "$NUMBER_WIDTH" "$next"
 
@@ -792,8 +1138,14 @@ printf -v padded '%0*d' "$NUMBER_WIDTH" "$next"
 # scan with a different rule would refuse numbers the daemon considers free.
 
 target="$plan_dir/$padded-$name"
-if [[ -e "$target" ]]; then
-    die "target folder already exists: $target"
+# In hybrid mode the folder is created on the plans branch and reached through
+# a link at $target, which is also the path reported to the caller.
+link_target="$target"
+if [[ -n "$meta_dir" ]]; then
+    target="$meta_dir/$padded-$name"
+fi
+if [[ -e "$target" || -e "$link_target" || -L "$link_target" ]]; then
+    die "target folder already exists: $link_target"
 fi
 
 # --- create the folder + scaffold PLAN.md ----------------------------------
@@ -863,7 +1215,7 @@ cat > "$plan_file" <<PLAN
 
 <!-- Curated milestones + delivery commit hashes only (git is the SSoT for
      "when" — do not add dates). The blow-by-blow activity log lives in
-     JOURNAL/$padded-Journal-YY-MM-DD.md — see CLAUDE/PlanJournalling.md. -->
+     JOURNAL/YYYY-MM-DD/<entry>.md — see CLAUDE/PlanJournalling.md. -->
 
 - <!-- milestone or delivery commit hash -->
 PLAN
@@ -871,9 +1223,9 @@ fi
 
 # --- scaffold the plan JOURNAL/ (Plan 00163) -------------------------------
 
-# First-class plan journalling: a JOURNAL/ subfolder of per-day, append-only
-# files NNNNN-Journal-YY-MM-DD.md — the linear activity log complementary to
-# PLAN.md. Gated on a project-owned _JOURNAL_TEMPLATE_.md whose presence is the
+# First-class plan journalling: a JOURNAL/ subfolder of per-day folders holding
+# one append-only file per entry (JOURNAL/YYYY-MM-DD/HHMMSSZ-<category>-<hex>.md)
+# — the linear activity log complementary to PLAN.md. Gated on a project-owned _JOURNAL_TEMPLATE_.md whose presence is the
 # "this project journals" marker, so non-journalling projects get clean plans.
 # Written with bash (mkdir / cat), not the Write tool — same reason as PLAN.md.
 # (JOURNAL_DIR_BASENAME / JOURNAL_TEMPLATE_BASENAME are declared once, near
@@ -884,25 +1236,30 @@ if [[ -f "$journal_template_file" ]]; then
     if ! mkdir "$journal_dir"; then
         die "could not create journal folder '$journal_dir'"
     fi
-    # UTC, not local (Plan 00427 D3): every day-file's sentinel promises UTC
-    # timestamps, including this scaffolder-written seed entry.
-    # ONE invocation for both fields: two calls can straddle midnight UTC, and
-    # the day names the FILE while the time stamps the ENTRY — so a straddle
-    # writes a `## 00:00` entry into the previous day's file, which
-    # journal-entry-ordering and journal-entry-future-dated then flag.
-    journal_stamp="$(date -u +%y-%m-%d' '%H:%M)"
-    journal_day="${journal_stamp%% *}"
-    journal_time="${journal_stamp##* }"
-    journal_file="$journal_dir/$padded-Journal-$journal_day.md"
+    # UTC, not local (Plan 00427 D3). ONE `date` call for the folder date and
+    # the time, so a midnight-UTC straddle cannot split them.
+    journal_stamp="$(date -u +%Y-%m-%d' '%H%M%S)"
+    journal_ymd="${journal_stamp%% *}"
+    journal_hms="${journal_stamp##* }"
+    journal_day="${journal_ymd:2}"
+    journal_time="${journal_hms:0:2}:${journal_hms:2:2}"
     if ! journal_body="$(cat "$journal_template_file")"; then
         die "could not read journal template '$journal_template_file'"
     fi
+    # The template's seeded `## {{TIME}} · action` entry records plan CREATION;
+    # it becomes this plan's first entry file (Plan 00543).
+    seed_marker="## {{TIME}}"
+    if [[ "$journal_body" != *"$seed_marker"* ]]; then
+        die "journal template '$journal_template_file' has no seeded '$seed_marker' entry"
+    fi
+    journal_body="$seed_marker${journal_body#*"$seed_marker"}"
     journal_body="${journal_body//\{\{PLAN_NUMBER\}\}/$padded}"
     journal_body="${journal_body//\{\{PLAN_TITLE\}\}/$title}"
     journal_body="${journal_body//\{\{DATE\}\}/$journal_day}"
     journal_body="${journal_body//\{\{TIME\}\}/$journal_time}"
     journal_body="${journal_body//\{\{OWNER\}\}/$owner}"
-    printf '%s\n' "$journal_body" > "$journal_file"
+    _write_journal_entry "$journal_dir" "$journal_ymd" "$journal_hms" action "$journal_body" >/dev/null \
+        || die "could not write the seeded journal entry under '$journal_dir'"
 fi
 
 # --- advance the counter (only after a successful write) -------------------
@@ -914,13 +1271,29 @@ new_counter="$next"
 if (( counter > new_counter )); then
     new_counter="$counter"
 fi
-git -C "$repo_root" config --local "$COUNTER_KEY" "$new_counter"
+write_counter "$repo_root" "$new_counter"
 
 # Lock is released by the EXIT trap (release_lock).
 
+# --- hybrid storage: link, commit and publish the new plan (Plan 00649) -----
+
+# The number is taken, so release the numbering lock before the plans verbs
+# take their own: the two locks are never nested.
+if [[ -n "$meta_dir" ]]; then
+    release_lock
+    plans_cli mount --quiet >&2 || die "plans mount failed after creating $target"
+    plans_cli commit -m "Plan $padded: create $name" "$target" >&2 \
+        || die "could not commit the new plan on the plans branch: $target"
+    # A rejected or offline push never loses the plan: it is committed locally,
+    # and the next `plans push` publishes it.
+    if ! plans_cli push >&2; then
+        printf 'mkplan: warning: the new plan is committed on the plans branch but not pushed; run: hooks-daemon plans push\n' >&2
+    fi
+fi
+
 # --- report ----------------------------------------------------------------
 
-rel_target="${target#"$repo_root"/}"
+rel_target="${link_target#"$repo_root"/}"
 # Stated for the dedupe dispatch below. The scout is asked to report how many
 # live plans it checked, and until now the only thing that number could be
 # reconciled against was the scout's own enumeration -- which is no check at
@@ -946,5 +1319,9 @@ Next steps (not done automatically):
   - Fill in PLAN.md (overview, goals, tasks).
   - Add a row to $plan_rel/README.md under "Active Plans" (if the project keeps one).
 DONE
+if [[ -n "$meta_dir" ]]; then
+    printf '  - This plan lives on the plans branch: its index row goes in %s/README.md,\n' "$meta_dir" >&2
+    printf '    committed with hooks-daemon plans commit (not in %s/README.md).\n' "$plan_rel" >&2
+fi
 
-printf '%s\n' "$target"
+printf '%s\n' "$link_target"
